@@ -1,0 +1,78 @@
+name: Wake Gấu daily reports
+on:
+  schedule:
+    - cron: '20 17 * * *'
+    - cron: '10 23 * * *'
+    - cron: '15 1 * * *'
+    - cron: '40 1 * * *'
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: gau-render-daily-tick
+  cancel-in-progress: false
+jobs:
+  wake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    steps:
+      - name: Wake server and wait for closed-day publication
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import datetime as dt, json, time, urllib.request, urllib.error
+          from zoneinfo import ZoneInfo
+          URL = "https://dalgom-ai-studio.onrender.com/api/insight/auto-tick"
+          HEADER = {"X-Gau-Schedule": "1", "Accept": "application/json"}
+          ZONE = ZoneInfo("Asia/Ho_Chi_Minh")
+          ALLOWED_FABI = {"ready", "pending", "running", "failed", "disabled"}
+          ALLOWED_MARKET = {"ready", "pending", "running", "failed", "not_due"}
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**kw): return None
+          opener=urllib.request.build_opener(NoRedirect)
+          def fetch(method, timeout):
+              req=urllib.request.Request(URL, data=b"" if method=="POST" else None, headers=HEADER, method=method)
+              with opener.open(req,timeout=timeout) as res:
+                  if res.status not in (200,202): raise ValueError("invalid HTTP status")
+                  raw=res.read(4097)
+                  if len(raw)>4096: raise ValueError("oversized status")
+              obj=json.loads(raw)
+              if not isinstance(obj,dict) or not {"date","fabi","market"}.issubset(obj): raise ValueError("invalid status schema")
+              if obj["date"]!=dt.datetime.now(ZONE).date().isoformat(): raise ValueError("stale date")
+              if obj["fabi"] not in ALLOWED_FABI or obj["market"] not in ALLOWED_MARKET: raise ValueError("invalid flags")
+              return obj
+          def complete(obj):
+              not_due=(dt.datetime.now(ZONE).hour<8 and obj["market"]=="not_due")
+              return obj["fabi"]=="ready" and (obj["market"]=="ready" or not_due)
+          def notify():
+              try:
+                  req=urllib.request.Request("https://dalgom-ai-studio.onrender.com/api/insight/push-check",data=b"",headers={"X-Gau-Paper-Check":"1"},method="POST")
+                  with opener.open(req,timeout=20) as res:
+                      if res.status==204: print("Notification check accepted.")
+              except Exception: pass
+          def main():
+              # Only one POST: response may time out during cold start even when the server accepted it.
+              try:
+                  obj=fetch("POST",90)
+                  if complete(obj):
+                      notify(); print("FABi ready; market ready or not yet due.")
+                      return 0
+              except Exception:
+                  pass
+              deadline=time.monotonic()+360
+              while time.monotonic()<deadline:
+                  try:
+                      obj=fetch("GET",min(15,max(1,deadline-time.monotonic())))
+                      if complete(obj):
+                          notify(); print("FABi ready; market ready or not yet due.")
+                          return 0
+                      # Pending or transient failure can recover while job completes; do not send another POST.
+                      if obj["fabi"]=="disabled":
+                          print("::error::FABi job disabled; publication not verified.")
+                          return 1
+                  except Exception:
+                      pass
+                  time.sleep(min(10,max(0,deadline-time.monotonic())))
+              print("::error::Daily publication status not verified; next scheduled wake will retry.")
+              return 1
+          raise SystemExit(main())
+          PY
